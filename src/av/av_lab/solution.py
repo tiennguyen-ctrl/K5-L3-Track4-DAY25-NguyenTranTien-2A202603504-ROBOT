@@ -51,7 +51,14 @@ def bicycle_step(state, steer: float, accel: float, dt: float = 0.05, wheelbase:
         New ``np.array([x, y, yaw, v])``.
     """
     # BEGIN TODO 1
-    raise NotImplementedError("TODO 1 chưa làm")
+    x, y, yaw, v = (float(q) for q in state[:4])
+    lr = wheelbase / 2.0                                   # điểm tham chiếu ở giữa xe
+    beta = math.atan(lr / wheelbase * math.tan(steer))     # góc trượt: hướng vận tốc lệch khỏi thân xe
+    x += v * math.cos(yaw + beta) * dt
+    y += v * math.sin(yaw + beta) * dt
+    yaw += v / lr * math.sin(beta) * dt                    # tốc độ quay thân xe
+    v = max(0.0, v + accel * dt)                           # xe không chạy lùi
+    return np.array([x, y, yaw, v])
     # END TODO 1
 
 
@@ -61,7 +68,10 @@ def turning_radius(steer: float, wheelbase: float = WHEELBASE) -> float:
     Returns ``inf`` for ``steer == 0``; the sign follows the steering (positive = left).
     """
     # BEGIN TODO 1
-    raise NotImplementedError("TODO 1 chưa làm")
+    t = math.tan(steer)
+    if abs(t) < 1e-12:
+        return math.inf                                    # bánh thẳng: đi thẳng, bán kính vô hạn
+    return wheelbase / t                                   # dấu theo tan: rẽ trái dương
     # END TODO 1
 
 
@@ -91,7 +101,45 @@ def astar(blocked, start, goal):
         List of ``(row, col)`` from start to goal (both included), or ``None`` if unreachable.
     """
     # BEGIN TODO 2
-    raise NotImplementedError("TODO 2 chưa làm")
+    g = np.asarray(blocked, bool)
+    H, W = g.shape
+    start, goal = (int(start[0]), int(start[1])), (int(goal[0]), int(goal[1]))
+
+    def bad(c):                                            # ngoài lưới hoặc bị chặn
+        return not (0 <= c[0] < H and 0 <= c[1] < W) or g[c]
+
+    if bad(start) or bad(goal):
+        return None
+
+    def h(c):                                              # heuristic Euclid: không vượt chi phí thật
+        return math.hypot(c[0] - goal[0], c[1] - goal[1])
+
+    moves = [(dr, dc, math.hypot(dr, dc)) for dr in (-1, 0, 1) for dc in (-1, 0, 1) if dr or dc]
+    gcost, parent, closed = {start: 0.0}, {start: None}, set()
+    heap, tie = [(h(start), 0, start)], 0
+    while heap:
+        _, _, cur = heapq.heappop(heap)
+        if cur in closed:                                  # bản ghi cũ, đã có đường rẻ hơn
+            continue
+        if cur == goal:
+            path = []
+            while cur is not None:
+                path.append(cur)
+                cur = parent[cur]
+            return path[::-1]
+        closed.add(cur)
+        for dr, dc, cost in moves:
+            nb = (cur[0] + dr, cur[1] + dc)
+            if bad(nb) or nb in closed:
+                continue
+            if dr and dc and (bad((cur[0], cur[1] + dc)) or bad((cur[0] + dr, cur[1]))):
+                continue                                   # không cắt góc qua ô bị chặn
+            ng = gcost[cur] + cost
+            if ng < gcost.get(nb, math.inf):
+                gcost[nb], parent[nb] = ng, cur
+                tie += 1
+                heapq.heappush(heap, (ng + h(nb), tie, nb))
+    return None
     # END TODO 2
 
 
@@ -111,7 +159,74 @@ def plan_parking(env, margin_cells: int = 1, margin: float = 0.3, radius: float 
         ``(n, 2)`` array of ``[x, y]`` (m), or ``None``.
     """
     # BEGIN TODO 2
-    raise NotImplementedError("TODO 2 chưa làm")
+    cell = env.cell
+    sx, sy = float(env.start[0]), float(env.start[1])
+    gx, gy = float(env.goal[0]), float(env.goal[1])
+    gh = float(env.goal[2])
+    s_cell, g_cell = env.cell_of(sx, sy), env.cell_of(gx, gy)
+    cells, grid, approach = None, None, None
+    for m in range(margin_cells + 1, -1, -1):              # biên dày trước, không có đường thì mỏng dần
+        grid = inflate(env.grid, m)
+        grid[s_cell] = grid[g_cell] = False                # ô xuất phát và ô đích luôn trống
+        # Điểm tiếp cận: lùi khỏi đích ngược hướng đỗ 6 m (rồi 5, 4, 3 m) cho chặng cuối là đoạn thẳng,
+        # xe dài 4,6 m quay tối thiểu R = 4,57 m nên cần chỗ để nắn thẳng trước khi vào ô đỗ.
+        for back in (6.0, 5.0, 4.0, 3.0):
+            ax, ay = gx - back * math.cos(gh), gy - back * math.sin(gh)
+            a_cell = env.cell_of(ax, ay)
+            if (0 <= a_cell[0] < grid.shape[0] and 0 <= a_cell[1] < grid.shape[1] and not grid[a_cell]
+                    and all(env.pose_free(gx - u * math.cos(gh), gy - u * math.sin(gh), gh)
+                            for u in np.arange(0.0, back + 1e-9, 0.25))):
+                cells = astar(grid, s_cell, a_cell)
+                if cells is not None:
+                    approach = (ax, ay)
+                    break
+        if cells is None:                                  # không có điểm tiếp cận dùng được: đi thẳng tới đích
+            cells = astar(grid, s_cell, g_cell)
+        if cells is not None:
+            break
+    if cells is None:
+        return None
+    # Ô (hàng = y, cột = x) -> tâm ô theo mét; ghim hai đầu vào đúng điểm xuất phát và điểm cuối.
+    pts = np.array([[(c + 0.5) * cell, (r + 0.5) * cell] for r, c in cells])
+    pts[0] = (sx, sy)
+    pts[-1] = approach if approach is not None else (gx, gy)
+
+    def centre_ok(x, y):
+        """Tâm xe nằm trong ô trống của lưới ĐÃ LÀM PHỒNG (giữ biên mà A* đã đảm bảo)."""
+        r, c = env.cell_of(x, y)
+        return 0 <= r < grid.shape[0] and 0 <= c < grid.shape[1] and not grid[r, c]
+
+    def free(x, y, head):                                  # dùng cho cả cắt tắt lẫn bo góc
+        return centre_ok(x, y) and env.pose_free(x, y, head)
+
+    def clear(a, b):
+        """Đoạn a -> b đi được: mỗi 0,25 m, tâm ở ô trống của lưới làm phồng và khung xe (hướng theo đoạn)
+        trống, kể cả khi lệch ``margin`` sang hai bên."""
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        head = math.atan2(dy, dx)
+        nx, ny = -math.sin(head), math.cos(head)           # pháp tuyến trái của đoạn
+        for u in np.linspace(0.0, 1.0, max(2, int(math.ceil(length / 0.25)) + 1)):
+            x, y = a[0] + dx * u, a[1] + dy * u
+            if not centre_ok(x, y):
+                return False
+            for off in (0.0, margin, -margin):
+                if not env.pose_free(x + nx * off, y + ny * off, head):
+                    return False
+        return True
+
+    # Bỏ điểm thừa: từ điểm i, nhảy tới điểm xa nhất j mà đoạn i -> j còn trống (luôn giữ được i + 1).
+    keep, i = [pts[0]], 0
+    while i < len(pts) - 1:
+        j = len(pts) - 1
+        while j > i + 1 and not clear(pts[i], pts[j]):
+            j -= 1
+        keep.append(pts[j])
+        i = j
+    if approach is not None:
+        keep.append(np.array([gx, gy]))                    # chặng cuối thẳng: điểm tiếp cận -> đích
+    path = fillet(np.array(keep), radius, free)            # bo góc bằng cung tròn bán kính `radius`
+    return resample(path, spacing)                         # điểm dày: bộ bám đường tìm điểm GẦN NHẤT
     # END TODO 2
 
 
@@ -181,7 +296,24 @@ def quintic_lane_change(road, s0: float, d0: float, d_dot0: float, d1: float, v:
         dict ``t, s, d, xy (n, 2), jerk_cost`` (``sum(d'''(t)^2) * dt``) and ``coeffs`` (6,), lowest order first.
     """
     # BEGIN TODO 3
-    raise NotImplementedError("TODO 3 chưa làm")
+    # Ba điều kiện đầu cho ngay c0, c1, c2; ba điều kiện cuối là hệ tuyến tính 3x3 cho c3, c4, c5.
+    c0, c1, c2 = float(d0), float(d_dot0), 0.0
+    A = np.array([[T ** 3, T ** 4, T ** 5],
+                  [3 * T ** 2, 4 * T ** 3, 5 * T ** 4],
+                  [6 * T, 12 * T ** 2, 20 * T ** 3]])
+    rhs = np.array([d1 - c0 - c1 * T,                      # d(T) = d1
+                    -c1,                                   # d'(T) = 0
+                    0.0])                                  # d''(T) = 0
+    c3, c4, c5 = np.linalg.solve(A, rhs)
+    coeffs = np.array([c0, c1, c2, c3, c4, c5])
+    n = max(1, int(round(T / dt)))
+    t = np.linspace(0.0, T, n + 1)                         # t = 0, dt, ..., T (điểm cuối đúng bằng T)
+    d = np.polyval(coeffs[::-1], t)
+    jerk = 6 * c3 + 24 * c4 * t + 60 * c5 * t ** 2         # d'''(t)
+    s = s0 + v * t
+    x, y, _ = road.to_xy(s, d)
+    return {"t": t, "s": s, "d": d, "xy": np.stack([np.asarray(x, float), np.asarray(y, float)], axis=1),
+            "jerk_cost": float(np.sum(jerk ** 2) * dt), "coeffs": coeffs}
     # END TODO 3
 
 
@@ -192,7 +324,10 @@ def min_duration(D: float, a_lat_max: float = 2.0, j_lat_max: float = 4.0) -> fl
     ``60 * D / T^3`` (derive them: maxima of ``d''`` and ``d'''``).
     """
     # BEGIN TODO 3
-    raise NotImplementedError("TODO 3 chưa làm")
+    D = abs(float(D))
+    t_acc = math.sqrt(10.0 / math.sqrt(3.0) * D / a_lat_max)    # 10/sqrt(3) D / T^2 <= a_lat_max
+    t_jerk = (60.0 * D / j_lat_max) ** (1.0 / 3.0)               # 60 D / T^3 <= j_lat_max
+    return max(t_acc, t_jerk)                                    # phải thoả cả hai: lấy T lớn hơn
     # END TODO 3
 
 
@@ -208,7 +343,12 @@ def pid_step(state, err: float, dt: float, kp: float, ki: float = 0.0, kd: float
         ``(u, (integral, err))``.
     """
     # BEGIN TODO 4
-    raise NotImplementedError("TODO 4 chưa làm")
+    integral, prev = state
+    integral = min(i_limit, max(-i_limit, integral + err * dt))    # chống bão hoà tích phân: kẹp tích phân
+    deriv = 0.0 if prev is None else (err - prev) / dt            # bước đầu không có đạo hàm (không "giật")
+    u = kp * err + ki * integral + kd * deriv
+    u = min(limit, max(-limit, u))                                # kẹp đầu ra
+    return u, (integral, err)
     # END TODO 4
 
 
@@ -219,7 +359,14 @@ def pure_pursuit(pose, target, wheelbase: float = WHEELBASE) -> float:
     With ``(lx, ly)`` the target in the car frame and ``l^2 = lx^2 + ly^2``: ``atan2(2 L ly, l^2)`` (0 if ``l^2 < 1e-6``).
     """
     # BEGIN TODO 5
-    raise NotImplementedError("TODO 5 chưa làm")
+    x, y, yaw = (float(q) for q in pose[:3])
+    dx, dy = float(target[0]) - x, float(target[1]) - y
+    lx = math.cos(yaw) * dx + math.sin(yaw) * dy           # điểm đích trong hệ xe: lx phía trước
+    ly = -math.sin(yaw) * dx + math.cos(yaw) * dy          # ly sang trái
+    l2 = lx * lx + ly * ly
+    if l2 < 1e-6:
+        return 0.0
+    return math.atan2(2.0 * wheelbase * ly, l2)            # = atan(2 L sin(alpha) / l)
     # END TODO 5
 
 
@@ -230,7 +377,15 @@ def stanley(pose, v: float, path_xy, path_yaw, k: float = 1.2, k_soft: float = 1
     return ``wrap(path_yaw[p] - yaw) + atan2(-k e, v + k_soft)``.
     """
     # BEGIN TODO 5
-    raise NotImplementedError("TODO 5 chưa làm")
+    x, y, yaw = (float(q) for q in pose[:3])
+    fx = x + 0.5 * wheelbase * math.cos(yaw)               # trục trước = tâm xe + L/2 theo hướng xe
+    fy = y + 0.5 * wheelbase * math.sin(yaw)
+    pts = np.asarray(path_xy, float)
+    p = int(np.argmin((pts[:, 0] - fx) ** 2 + (pts[:, 1] - fy) ** 2))   # điểm đường gần trục trước nhất
+    py = float(path_yaw[p])
+    rx, ry = fx - pts[p, 0], fy - pts[p, 1]
+    e = math.cos(py) * ry - math.sin(py) * rx              # tích có hướng tiếp tuyến x (trục trước - p): > 0 khi lệch trái
+    return _wrap(py - yaw) + math.atan2(-k * e, v + k_soft)
     # END TODO 5
 
 
@@ -262,7 +417,25 @@ class LaneKeeper:
 
     def __call__(self, obs):
         # BEGIN TODO 6
-        raise NotImplementedError("TODO 6 chưa làm")
+        x, y, yaw, v = (float(q) for q in obs["ego"][:4])
+        s = float(obs["frenet"][0])
+        if self.lane_d is None:                            # nhớ làn xuất phát, giữ nó suốt lượt chạy
+            self.lane_d = float(obs["lane"]["d_centers"][obs["lane"]["index"]])
+        if self.law == "pure_pursuit":
+            ld = max(self.ld_min, self.ld_gain * v)        # khoảng nhìn trước tăng theo tốc độ
+            tx, ty, _ = self.road.to_xy(s + ld, self.lane_d)
+            steer = pure_pursuit((x, y, yaw), (float(tx), float(ty)))
+        else:
+            ss = s + np.arange(-5.0, 30.0, 0.5)            # đoạn tâm làn quanh xe, đủ phủ trục trước
+            px, py, pyaw = self.road.to_xy(ss, self.lane_d)
+            steer = stanley((x, y, yaw), v, np.stack([px, py], axis=1), pyaw, k=self.k)
+            if self.ff:                                    # feed-forward: góc lái để đi đúng độ cong của đường
+                kappa = float(self.road.curvature_at(s + 0.5 * WHEELBASE))
+                steer += math.atan(WHEELBASE * kappa)
+        steer = max(-MAX_STEER, min(MAX_STEER, steer))
+        v_ref = curve_speed(self.road, s, self.v_set)      # giảm tốc trước khúc cua
+        accel, self.pid = pid_step(self.pid, v_ref - v, 0.05, self.kp_v, self.ki_v, limit=3.0, i_limit=10.0)
+        return steer, accel
         # END TODO 6
 
 
@@ -288,18 +461,81 @@ class Controller(DriverScaffold):
     def _d_ref(self, t, lane_d):
         """Lateral reference (m) at time ``t``: the running quintic, else the target lane centre (no side effects)."""
         # BEGIN TODO 7
-        raise NotImplementedError("TODO 7 chưa làm")
+        p = self.plan
+        if p is None:
+            return float(lane_d)                           # không đổi làn: bám tâm làn đích
+        tau = float(t) - p["t0"]                           # thời gian tính từ lúc bắt đầu đổi làn
+        if tau >= p["t"][-1]:
+            return float(p["d"][-1])                       # đã xong quỹ đạo: đứng ở làn mới
+        return float(np.interp(max(tau, 0.0), p["t"], p["d"]))
         # END TODO 7
 
     def _decide(self, obs, s, d, v, acts):
         """Pick the target lane; start a quintic plan when it changes."""
         # BEGIN TODO 7
-        raise NotImplementedError("TODO 7 chưa làm")
+        if self.plan is not None or self.cooldown > 0:     # đang đổi làn hoặc vừa đổi xong: giữ nguyên
+            return
+        road, cur = self.road, self.target
+        new = None
+        if self.blocked_ahead(float(road.lane_d(cur)), s, v, acts):
+            # Xe chậm chắn trước: thử vượt bên trái trước, rồi bên phải; làn đích phải an toàn và không bị chắn.
+            for lane in (cur + 1, cur - 1):
+                if (0 <= lane < road.lanes and self.lane_is_safe(lane, s, d, v, acts)
+                        and not self.blocked_ahead(float(road.lane_d(lane)), s, v, acts)):
+                    new = lane
+                    break
+        elif cur > 0:
+            # Giữ phải: làn bên phải an toàn và phía trước trống ít nhất 80 m thì về làn phải.
+            right = cur - 1
+            lead = self.lead_gap(float(road.lane_d(right)), s, acts)
+            if (lead is None or lead[0] > 80.0) and self.lane_is_safe(right, s, d, v, acts):
+                new = right
+        if new is None:
+            return
+        d1 = float(road.lane_d(new))
+        d_dot0 = v * math.sin(float(obs["frenet"][2]))     # tốc độ ngang hiện tại (m/s)
+        T = max(self.t_lc, min_duration(d1 - d))           # đủ lâu để gia tốc ngang và jerk ngang trong giới hạn
+        plan = quintic_lane_change(road, s, d, d_dot0, d1, max(v, 1.0), T, dt=0.05)
+        plan["t0"] = float(obs["t"])
+        self.plan, self.target = plan, new
+        self.cooldown = T + 1.0                            # chờ thêm 1 s sau khi đổi xong mới được đổi tiếp
         # END TODO 7
 
     def __call__(self, obs):
         # BEGIN TODO 7
-        raise NotImplementedError("TODO 7 chưa làm")
+        dt = 0.05
+        t = float(obs["t"])
+        x, y, yaw, v = (float(q) for q in obs["ego"][:4])
+        s, d = float(obs["frenet"][0]), float(obs["frenet"][1])
+        road = self.road
+        acts = self.perceive(obs)                          # xe khác trong hệ Frenet (có nhớ khi bị mất dấu)
+        if self.target is None:
+            self.target = int(road.lane_index(d))          # làn xuất phát
+        self.cooldown = max(0.0, self.cooldown - dt)
+        if self.plan is not None and t - self.plan["t0"] >= self.plan["t"][-1]:
+            self.plan = None                               # quỹ đạo đổi làn đã chạy xong
+        self._decide(obs, s, d, v, acts)
+        lane_d = float(road.lane_d(self.target))
+        # Tốc độ: ACC theo xe trước ở làn hiện tại và làn đích, giới hạn tốc độ vào cua, giới hạn jerk (scaffold).
+        lanes_d = sorted({float(road.lane_d(road.lane_index(d))), lane_d})
+        self.accel = self.speed_command(s, d, v, lanes_d, acts, self.accel, dt)
+        # Đường tham chiếu ngang: d_ref theo quãng đường phía trước, đổi s -> thời gian bằng tốc độ hiện tại.
+        ss = s + np.arange(-5.0, 30.0, 0.5)
+        if self.plan is not None:
+            p = self.plan
+            ts = p["t0"] + (ss - p["s"][0]) / max(v, 1.0)
+            dd = np.array([self._d_ref(tt, lane_d) for tt in ts])
+        else:
+            dd = np.full_like(ss, lane_d)
+        px, py, pyaw = road.to_xy(ss, dd)
+        # Hướng đường tham chiếu = hướng đường + góc do d thay đổi theo s.
+        pyaw = np.asarray(pyaw, float) + np.arctan(np.gradient(dd, ss))
+        steer = stanley((x, y, yaw), v, np.stack([px, py], axis=1), pyaw, k=self.k_lat, k_soft=self.k_soft)
+        steer += math.atan(WHEELBASE * float(road.curvature_at(s + 0.5 * WHEELBASE)))   # feed-forward độ cong
+        steer = max(-MAX_STEER, min(MAX_STEER, steer))
+        extras = {"plan": np.stack([px, py], axis=1),
+                  "hud": {"target_lane": int(self.target), "d_ref": round(self._d_ref(t, lane_d), 2)}}
+        return steer, self.accel, extras
         # END TODO 7
 
 
